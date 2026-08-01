@@ -7925,6 +7925,7 @@ function computePLFromData(year) {
       'ค่าใช้จ่ายอื่นๆ','ค่าใช้จ่ายอื่นๆ-วัสดุสิ้นเปลือง','ค่าใช้จ่ายอื่นๆ-ไหว้พระ',
       'ค่าใช้จ่ายอื่นๆ-ค่าของห้องขนม','ค่าใช้จ่ายอื่นๆ-ค่าสื่อโฆษณา',
       'ค่าจ้างบริหาร - การตลาด (CEO)','ค่าจ้างบริหาร - บัญชี','ค่าซ่อมแซม - อาคาร',
+      'ค่าใช้จ่ายก่อสร้าง/ซ่อมแซมร้าน',
       'ประกันร้าน','ภาษีที่ดิน','ภาษี ภงด. 90','ภาษี ภพ 30.',
       'ค่าใช้จ่ายงาน Event']);
     const _countedPfx = c => c.startsWith('ค่าวัตถุดิบ-') || c.startsWith('ค่าเครื่องดื่มแอลกอฮอล์-') || c.startsWith('ค่าขนส่ง');
@@ -7996,7 +7997,7 @@ function computePLFromData(year) {
     const opex_accountant= sumCat(c => c === 'ค่าจ้างบริหาร - บัญชี');
     const opex_admin_total = opex_ceo + opex_accountant;
 
-    const opex_repair      = sumCat(c => c === 'ค่าซ่อมแซม - อาคาร');
+    const opex_repair      = sumCat(c => c === 'ค่าซ่อมแซม - อาคาร' || c === 'ค่าใช้จ่ายก่อสร้าง/ซ่อมแซมร้าน');
     const opex_depreciation= 0;
     const opex_total = opex_selling_total + opex_admin_total + opex_repair;
 
