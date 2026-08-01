@@ -2869,6 +2869,7 @@ function saveData(d) {
       _showSaveError(e.message || 'บันทึกขึ้น Cloud ไม่สำเร็จ');
     });
   }
+  scheduleAutoBackup();   // ตั้งเวลาสำรองขึ้น Drive หลังหยุดคีย์ (debounce)
 }
 
 // ── แถบเตือนค้างจอเมื่อบันทึกขึ้น Cloud ไม่สำเร็จ (ไม่ให้ข้อมูลหายเงียบ) ──
@@ -2906,7 +2907,16 @@ const BACKUP_LS_KEY = 'aimaoch_lastbackup';
 // ── สำรองข้อมูลขึ้น Google Drive อัตโนมัติ (ผ่าน Google Apps Script Web App) ──
 // วาง URL ของ Web App (.../exec) ที่ได้จากการ deploy Apps Script ตรงนี้ ถ้าเว้นว่าง = ปิดฟีเจอร์
 const AUTO_BACKUP_URL = 'https://script.google.com/macros/s/AKfycbyt3orkV5PTWRjB9PXGbMpUcmVmk_gTtc-Ah8SS2edyoZYJLv0LO9zL_U_aW-3Q7BUJ/exec';
-const AUTO_BACKUP_LS_KEY = 'aimaoch_autodrive_last';
+const AUTO_BACKUP_DEBOUNCE_MS = 90000;   // สำรองหลังบันทึกครั้งสุดท้าย 90 วินาที (รอให้คีย์เสร็จจริง)
+let _autoBackupTimer = null;
+
+// เรียกหลังบันทึกข้อมูล (saveData) — ตั้งเวลาถอยหลัง ถ้าบันทึกใหม่เข้ามาจะรีเซ็ตเวลา
+// => ส่งขึ้น Drive ครั้งเดียวหลังหยุดคีย์ ไม่ว่าจะกลางวันหรือกลางคืน
+function scheduleAutoBackup() {
+  if (!AUTO_BACKUP_URL || !_dbReady) return;
+  clearTimeout(_autoBackupTimer);
+  _autoBackupTimer = setTimeout(() => { autoBackupToDrive(); }, AUTO_BACKUP_DEBOUNCE_MS);
+}
 
 async function autoBackupToDrive(force) {
   if (!AUTO_BACKUP_URL) return;                       // ยังไม่ตั้ง URL → ข้าม
@@ -2914,11 +2924,9 @@ async function autoBackupToDrive(force) {
   const n = (data.txs||[]).length + (data.po_items||[]).length + (data.daily_inc||[]).length;
   if (n === 0) return;                                // ไม่มีข้อมูล → ไม่ส่ง (กันเขียนทับด้วยไฟล์ว่าง)
   const today = new Date().toISOString().slice(0,10);
-  if (!force && localStorage.getItem(AUTO_BACKUP_LS_KEY) === today) return; // วันนี้ส่งแล้ว
-  const now = new Date();
-  const stamp = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}_${String(now.getHours()).padStart(2,'0')}${String(now.getMinutes()).padStart(2,'0')}`;
+  // 1 ไฟล์ต่อวัน — ชื่อไฟล์เป็นวันที่ล้วน (Apps Script จะทับไฟล์เดิมของวันนั้น)
   const payload = {
-    filename: `aimaoch_backup_${stamp}.json`,
+    filename: `aimaoch_backup_${today.replace(/-/g,'')}.json`,
     date: today,
     count: n,
     latest: _maxDate(data),
@@ -2927,7 +2935,6 @@ async function autoBackupToDrive(force) {
   try {
     // ส่งเป็น text/plain เพื่อเลี่ยง CORS preflight (Apps Script อ่านจาก e.postData.contents)
     await fetch(AUTO_BACKUP_URL, { method:'POST', body: JSON.stringify(payload) });
-    localStorage.setItem(AUTO_BACKUP_LS_KEY, today);
     if (force) toast('☁️ สำรองข้อมูลขึ้น Google Drive แล้ว', 'success');
     console.log('autoBackupToDrive: ส่งขึ้น Drive สำเร็จ', payload.filename, n);
   } catch (e) {
@@ -10689,8 +10696,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderInventory();
   }
 
-  // สำรองขึ้น Google Drive อัตโนมัติ วันละ 1 ครั้ง (หน่วง 6 วิ ให้ข้อมูลนิ่งก่อน)
-  setTimeout(() => { try { autoBackupToDrive(); } catch (e) {} }, 6000);
+  // การสำรองขึ้น Drive หลักจะทำงานหลังคีย์เสร็จ (ผ่าน saveData → scheduleAutoBackup)
+  // ตรงนี้เป็นแค่ตาข่ายสำรองตอนปิดแท็บ — ส่งสถานะล่าสุดขึ้น Drive แบบเชื่อถือได้ด้วย sendBeacon
+  window.addEventListener('pagehide', () => {
+    try {
+      if (!AUTO_BACKUP_URL || !_dbReady) return;
+      const data = loadData();
+      const n = (data.txs||[]).length + (data.po_items||[]).length + (data.daily_inc||[]).length;
+      if (n === 0) return;
+      const today = new Date().toISOString().slice(0,10);
+      const payload = { filename:`aimaoch_backup_${today.replace(/-/g,'')}.json`, date:today, count:n, latest:_maxDate(data), json:JSON.stringify(data) };
+      navigator.sendBeacon(AUTO_BACKUP_URL, new Blob([JSON.stringify(payload)], {type:'text/plain'}));
+    } catch (e) {}
+  });
 });
 </script>
 </body>
