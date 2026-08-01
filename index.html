@@ -2708,9 +2708,9 @@ let _isSaving = false;       // guard: ป้องกัน onSnapshot overwrit
 let _isSavingTimer = null;
 
 // Split large arrays into separate docs to stay under 1MB Firestore limit
-// po_items is chunked into groups of 3000 to handle large datasets
+// po_items is chunked into groups of _PO_CHUNK to handle large datasets
 const _PO_CHUNK = 1000;
-const _PO_MAX_CHUNKS = 10; // supports up to 10,000 PO items
+const _PO_MAX_CHUNKS = 30; // supports up to 30,000 PO items
 
 async function _fsLoad() {
   const fetches = [
@@ -2785,6 +2785,13 @@ async function _fsSave(d, opts = {}) {
   // เขียนทุก doc เป็น batch เดียว — all-or-nothing (กัน torn write)
   // ถ้าพลาดกลางคัน = ไม่มี doc ไหนถูกเขียนเลย ไม่เกิดสภาพครึ่งๆ กลางๆ
   // ─────────────────────────────────────────────────────────────
+  // Overflow guard: อย่าให้ PO เกินความจุแล้วหายเงียบ — เตือนดังๆ ถ้าใกล้/เกินเพดาน
+  const _PO_CAP = _PO_CHUNK * _PO_MAX_CHUNKS;
+  if (po_items.length > _PO_CAP) {
+    console.error(`PO overflow: ${po_items.length} เกินความจุ ${_PO_CAP}`);
+    _showSaveError(`รายการ PO (${po_items.length}) เกินความจุระบบ (${_PO_CAP}) — ส่วนที่เกินจะไม่ถูกบันทึก กรุณาแจ้งผู้ดูแลเพื่อขยายความจุ`);
+  }
+
   const batch = _db.batch();
   batch.set(_COL.doc('main'), safeRest);
   batch.set(_COL.doc('daily_inc'), { items: _stripUndefined(daily_inc) });
@@ -9440,7 +9447,7 @@ function confirmClearAll() {
     _COL.doc('po_items').delete(),  // legacy
     _COL.doc('daily_inc').delete(),
   ];
-  for (let i = 0; i < 10; i++) delWrites.push(_COL.doc(`po_items_${i}`).delete());
+  for (let i = 0; i < _PO_MAX_CHUNKS; i++) delWrites.push(_COL.doc(`po_items_${i}`).delete());
   Promise.all(delWrites).catch(()=>{});
   toast('🗑️ ล้างข้อมูลทั้งหมดแล้ว — กำลังโหลดใหม่...', '');
   setTimeout(() => location.reload(), 1200);
@@ -10562,6 +10569,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!_dbReady || !snap.exists || _isSaving) return;
       const fresh = await _fsLoad();
       if (_isSaving) return; // ตรวจอีกครั้งหลัง async load — เผื่อ save เข้ามาระหว่าง load
+      // Anti-shrink: กัน torn/stale read จาก _fsLoad (อ่าน 12 doc ไม่ atomic)
+      // มาทับข้อมูลในเครื่องด้วยชุดที่รายการน้อยกว่า → ต้นเหตุ "คีย์แล้วหายบางที ต้องคีย์ซ้ำ"
+      const _n = a => Array.isArray(a) ? a.length : 0;
+      if (_n(fresh.po_items)  < _n(_dbCache.po_items)
+       || _n(fresh.txs)       < _n(_dbCache.txs)
+       || _n(fresh.daily_inc) < _n(_dbCache.daily_inc)) {
+        console.warn('onSnapshot: เมินอัปเดตที่ทำให้ข้อมูลหด (กันข้อมูลหาย)', {
+          po:   [_n(fresh.po_items),  _n(_dbCache.po_items)],
+          txs:  [_n(fresh.txs),       _n(_dbCache.txs)],
+          inc:  [_n(fresh.daily_inc), _n(_dbCache.daily_inc)],
+        });
+        return;
+      }
       _dbCache = fresh;
       renderOverview();
     }, () => {});
