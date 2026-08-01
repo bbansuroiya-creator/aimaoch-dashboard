@@ -2707,6 +2707,16 @@ let _dbReady = false;
 let _isSaving = false;       // guard: ป้องกัน onSnapshot overwrite ขณะ save
 let _isSavingTimer = null;
 
+// วันล่าสุดที่มีข้อมูล (ISO 'YYYY-MM-DD' เรียงตามตัวอักษรได้) — ใช้กันข้อมูล "ย้อนไปวันเก่า"
+function _maxDate(o) {
+  let m = '';
+  if (o) {
+    for (const t of (o.txs || []))       if (t && t.date > m) m = t.date;
+    for (const e of (o.daily_inc || [])) if (e && e.date > m) m = e.date;
+  }
+  return m;
+}
+
 // Split large arrays into separate docs to stay under 1MB Firestore limit
 // po_items is chunked into groups of _PO_CHUNK to handle large datasets
 const _PO_CHUNK = 1000;
@@ -2821,9 +2831,16 @@ function saveData(d) {
     || _hasData(_dbCache.po_items) || Object.keys(_dbCache.salary_v2||{}).length > 0;
   const newHasData = _hasData(d.txs) || _hasData(d.daily_inc)
     || _hasData(d.po_items) || Object.keys(d.salary_v2||{}).length > 0;
-  if (currentHasData && !newHasData && !(d._resetConfirmed)) {
-    console.error('saveData BLOCKED: would wipe existing data!', {keys: Object.keys(d)});
-    toast('❌ บันทึกถูกยกเลิก: ข้อมูลใหม่ว่างเปล่า', 'error');
+  // ตรวจสำเนาในเครื่องด้วย — เผื่อ _dbCache ว่างเพราะโหลด Cloud พลาด (currentHasData เป็น false ทั้งที่จริงเคยมีข้อมูล)
+  // นี่คือด่านสุดท้ายกันเคส "เปิดมาว่าง แล้ว migration auto-save เขียนข้อมูลว่างทับ Cloud"
+  let _lsHasData = false;
+  try {
+    const _p = JSON.parse(localStorage.getItem(SK) || '{}');
+    _lsHasData = _hasData(_p.txs) || _hasData(_p.daily_inc) || _hasData(_p.po_items) || Object.keys(_p.salary_v2||{}).length > 0;
+  } catch {}
+  if ((currentHasData || _lsHasData) && !newHasData && !(d._resetConfirmed)) {
+    console.error('saveData BLOCKED: would wipe existing data!', {keys: Object.keys(d), currentHasData, _lsHasData});
+    toast('❌ บันทึกถูกยกเลิก: ข้อมูลใหม่ว่างเปล่า (กันข้อมูลหาย)', 'error');
     return;
   }
   // Guard: ป้องกัน pl_snapshot_2026 หาย — ถ้า cache มี snapshot ให้ preserve ไว้เสมอ
@@ -10535,27 +10552,20 @@ document.addEventListener('DOMContentLoaded', async () => {
       let _local = null;
       try { _local = _lsRaw ? JSON.parse(_lsRaw) : null; } catch {}
       const _localN = _cnt(_local);
-      // กู้ข้อมูลค้างเฉพาะเมื่อ "ข้อมูลในเครื่องไม่ได้น้อยผิดปกติเทียบกับ cloud"
-      // (กันเครื่องที่ localStorage ว่าง/เศษ เช่นเคยโหลดพลาด มาทับ/ค้างข้อมูลจริงบน cloud)
-      if (_dirty && _local && (_cloudN === 0 || _localN >= _cloudN * 0.5)) {
-        // ── มีข้อมูลจริงที่ยังไม่ได้เซฟค้างอยู่ในเครื่อง → กู้คืน ──
+      // ── เลือกแหล่งที่ "ข้อมูลครบกว่า" ระหว่าง Cloud กับสำเนาในเครื่อง ──
+      // ครอบคลุม 2 อาการ: (1) เปิดมาว่างทั้งระบบ (cloud=0) (2) ข้อมูลย้อนไปวันเก่ากว่า (cloud น้อยกว่าในเครื่อง)
+      // สาเหตุคือ cloud อ่านได้ไม่ครบ/ถูกเขียนทับ — ถ้าในเครื่องมีมากกว่า ให้ใช้ในเครื่องแล้วซิงก์กลับ ไม่ยอมให้ cloud ที่พร่องมาทับ
+      if (_local && _localN > _cloudN) {
         _dbCache = _local;
-        toast('♻️ พบข้อมูลที่ยังไม่ได้บันทึกขึ้น Cloud จากครั้งก่อน — กำลังบันทึกให้อัตโนมัติ...', 'warning');
+        toast(`♻️ ข้อมูลใน Cloud (${_cloudN}) น้อยกว่าสำเนาในเครื่อง (${_localN}) — กู้จากในเครื่องแล้วซิงก์กลับขึ้น Cloud...`, 'warning');
         _fsSave(_dbCache)
-          .then(() => toast('✅ บันทึกข้อมูลที่ค้างขึ้น Cloud สำเร็จแล้ว', 'success'))
-          .catch(() => _showSaveError('ยังบันทึกข้อมูลที่ค้างไม่สำเร็จ'));
-      } else if (Object.keys(fsData).length > 0) {
-        // cloud มีข้อมูล (และในเครื่องว่าง/น้อยผิดปกติ) → ใช้ cloud + เคลียร์ธงค้างที่ไม่ถูกต้องทิ้ง
+          .then(() => { try { localStorage.removeItem(SK + '_dirty'); } catch {} toast('✅ ซิงก์ข้อมูลขึ้น Cloud สำเร็จแล้ว', 'success'); })
+          .catch(() => _showSaveError('ยังซิงก์ข้อมูลขึ้น Cloud ไม่สำเร็จ — อย่าปิดหน้านี้'));
+      } else {
+        // Cloud ครบกว่าหรือเท่ากับในเครื่อง → ใช้ Cloud เป็นหลัก + อัปเดตสำเนาในเครื่องให้ตรงกัน (เป็น backup)
         try { localStorage.removeItem(SK + '_dirty'); } catch {}
         _dbCache = fsData;
-      } else {
-        // Firestore empty — migrate from localStorage if available
-        const lsRaw = _lsRaw;
-        if (lsRaw) {
-          _dbCache = JSON.parse(lsRaw);
-          await _fsSave(_dbCache);
-          toast('📤 ย้ายข้อมูลจากเครื่องนี้ขึ้น Cloud แล้ว', 'success');
-        }
+        try { localStorage.setItem(SK, JSON.stringify(fsData)); } catch {}
       }
     } catch (e) {
       console.error('Firestore init error:', e);
