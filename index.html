@@ -1209,6 +1209,10 @@ input[type="date"].form-input { font-family: var(--font-sans); }
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>
             ดาวน์โหลด Backup (.json)
           </button>
+          <button class="btn btn-outline" style="width:100%;margin-top:8px" onclick="autoBackupToDrive(true)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 17.58A5 5 0 0 0 18 8h-1.26A8 8 0 1 0 4 16.25"/><path d="M12 12v9m0-9 3 3m-3-3-3 3"/></svg>
+            สำรองขึ้น Google Drive เดี๋ยวนี้
+          </button>
         </div>
 
         <!-- Restore card -->
@@ -2898,6 +2902,39 @@ function _retrySave() {
 // localStorage fallback key (kept for migration only)
 const SK = 'aimaoch_v2';
 const BACKUP_LS_KEY = 'aimaoch_lastbackup';
+
+// ── สำรองข้อมูลขึ้น Google Drive อัตโนมัติ (ผ่าน Google Apps Script Web App) ──
+// วาง URL ของ Web App (.../exec) ที่ได้จากการ deploy Apps Script ตรงนี้ ถ้าเว้นว่าง = ปิดฟีเจอร์
+const AUTO_BACKUP_URL = 'https://script.google.com/macros/s/AKfycbyt3orkV5PTWRjB9PXGbMpUcmVmk_gTtc-Ah8SS2edyoZYJLv0LO9zL_U_aW-3Q7BUJ/exec';
+const AUTO_BACKUP_LS_KEY = 'aimaoch_autodrive_last';
+
+async function autoBackupToDrive(force) {
+  if (!AUTO_BACKUP_URL) return;                       // ยังไม่ตั้ง URL → ข้าม
+  const data = loadData();
+  const n = (data.txs||[]).length + (data.po_items||[]).length + (data.daily_inc||[]).length;
+  if (n === 0) return;                                // ไม่มีข้อมูล → ไม่ส่ง (กันเขียนทับด้วยไฟล์ว่าง)
+  const today = new Date().toISOString().slice(0,10);
+  if (!force && localStorage.getItem(AUTO_BACKUP_LS_KEY) === today) return; // วันนี้ส่งแล้ว
+  const now = new Date();
+  const stamp = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}_${String(now.getHours()).padStart(2,'0')}${String(now.getMinutes()).padStart(2,'0')}`;
+  const payload = {
+    filename: `aimaoch_backup_${stamp}.json`,
+    date: today,
+    count: n,
+    latest: _maxDate(data),
+    json: JSON.stringify(data),
+  };
+  try {
+    // ส่งเป็น text/plain เพื่อเลี่ยง CORS preflight (Apps Script อ่านจาก e.postData.contents)
+    await fetch(AUTO_BACKUP_URL, { method:'POST', body: JSON.stringify(payload) });
+    localStorage.setItem(AUTO_BACKUP_LS_KEY, today);
+    if (force) toast('☁️ สำรองข้อมูลขึ้น Google Drive แล้ว', 'success');
+    console.log('autoBackupToDrive: ส่งขึ้น Drive สำเร็จ', payload.filename, n);
+  } catch (e) {
+    console.warn('autoBackupToDrive: ส่งขึ้น Drive ไม่สำเร็จ', e);
+    if (force) toast('⚠️ สำรองขึ้น Drive ไม่สำเร็จ — ลองใหม่อีกครั้ง', 'warning');
+  }
+}
 
 function _checkBackupWarning() {
   const banner = document.getElementById('backup-banner');
@@ -10552,12 +10589,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       let _local = null;
       try { _local = _lsRaw ? JSON.parse(_lsRaw) : null; } catch {}
       const _localN = _cnt(_local);
-      // ── เลือกแหล่งที่ "ข้อมูลครบกว่า" ระหว่าง Cloud กับสำเนาในเครื่อง ──
-      // ครอบคลุม 2 อาการ: (1) เปิดมาว่างทั้งระบบ (cloud=0) (2) ข้อมูลย้อนไปวันเก่ากว่า (cloud น้อยกว่าในเครื่อง)
-      // สาเหตุคือ cloud อ่านได้ไม่ครบ/ถูกเขียนทับ — ถ้าในเครื่องมีมากกว่า ให้ใช้ในเครื่องแล้วซิงก์กลับ ไม่ยอมให้ cloud ที่พร่องมาทับ
-      if (_local && _localN > _cloudN) {
+      const _cloudMax = _maxDate(fsData);
+      const _localMax = _maxDate(_local);
+      // ── เลือกแหล่งที่ "ข้อมูลครบ/ใหม่กว่า" ระหว่าง Cloud กับสำเนาในเครื่อง ──
+      // ครอบคลุม 3 อาการ: (1) เปิดมาว่างทั้งระบบ (cloud=0) (2) ข้อมูลใน cloud น้อยกว่าในเครื่อง
+      // (3) ข้อมูล "ย้อนไปวันเก่ากว่า" (เช่น คีย์ถึงวันที่ 26 แต่เปิดมาเห็นแค่ 23) — เกิดจาก cloud อ่านมาไม่ครบ/torn read
+      //     ที่จำนวนรายการใกล้เคียงแต่วันล่าสุดเก่ากว่า → เช็คด้วย "วันล่าสุด" เพิ่มจากการนับจำนวน
+      // เงื่อนไขใช้ในเครื่อง: มีรายการมากกว่า  หรือ  วันล่าสุดใหม่กว่าโดยจำนวนไม่ได้น้อยลง
+      if (_local && (_localN > _cloudN || (_localMax > _cloudMax && _localN >= _cloudN))) {
         _dbCache = _local;
-        toast(`♻️ ข้อมูลใน Cloud (${_cloudN}) น้อยกว่าสำเนาในเครื่อง (${_localN}) — กู้จากในเครื่องแล้วซิงก์กลับขึ้น Cloud...`, 'warning');
+        toast(`♻️ ข้อมูลใน Cloud (${_cloudN} รายการ ล่าสุด ${_cloudMax||'-'}) เก่ากว่าสำเนาในเครื่อง (${_localN} รายการ ล่าสุด ${_localMax||'-'}) — กู้จากในเครื่องแล้วซิงก์กลับขึ้น Cloud...`, 'warning');
         _fsSave(_dbCache)
           .then(() => { try { localStorage.removeItem(SK + '_dirty'); } catch {} toast('✅ ซิงก์ข้อมูลขึ้น Cloud สำเร็จแล้ว', 'success'); })
           .catch(() => _showSaveError('ยังซิงก์ข้อมูลขึ้น Cloud ไม่สำเร็จ — อย่าปิดหน้านี้'));
@@ -10582,13 +10623,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       // Anti-shrink: กัน torn/stale read จาก _fsLoad (อ่าน 12 doc ไม่ atomic)
       // มาทับข้อมูลในเครื่องด้วยชุดที่รายการน้อยกว่า → ต้นเหตุ "คีย์แล้วหายบางที ต้องคีย์ซ้ำ"
       const _n = a => Array.isArray(a) ? a.length : 0;
+      const _freshMax = _maxDate(fresh), _curMax = _maxDate(_dbCache);
       if (_n(fresh.po_items)  < _n(_dbCache.po_items)
        || _n(fresh.txs)       < _n(_dbCache.txs)
-       || _n(fresh.daily_inc) < _n(_dbCache.daily_inc)) {
-        console.warn('onSnapshot: เมินอัปเดตที่ทำให้ข้อมูลหด (กันข้อมูลหาย)', {
+       || _n(fresh.daily_inc) < _n(_dbCache.daily_inc)
+       || (_freshMax && _curMax && _freshMax < _curMax)) {   // กัน "ย้อนวันเก่า": อัปเดตที่วันล่าสุดเก่ากว่าของเดิม
+        console.warn('onSnapshot: เมินอัปเดตที่ทำให้ข้อมูลหด/ย้อนวันเก่า (กันข้อมูลหาย)', {
           po:   [_n(fresh.po_items),  _n(_dbCache.po_items)],
           txs:  [_n(fresh.txs),       _n(_dbCache.txs)],
           inc:  [_n(fresh.daily_inc), _n(_dbCache.daily_inc)],
+          date: [_freshMax, _curMax],
         });
         return;
       }
@@ -10644,6 +10688,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderOverview();
     renderInventory();
   }
+
+  // สำรองขึ้น Google Drive อัตโนมัติ วันละ 1 ครั้ง (หน่วง 6 วิ ให้ข้อมูลนิ่งก่อน)
+  setTimeout(() => { try { autoBackupToDrive(); } catch (e) {} }, 6000);
 });
 </script>
 </body>
