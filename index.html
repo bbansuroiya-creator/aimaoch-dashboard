@@ -7658,23 +7658,15 @@ function renderReports() {
     const mo = i+1;
     const ym = `${repYear}-${String(mo).padStart(2,'0')}`;
     const pl = plData[mo] || {};
-    const hasSnap = data[snapKey]?.[String(mo)]?.revenue > 0;
-    let inc, exp, days;
-    if (hasSnap) {
-      inc  = pl.revenue || 0;
-      exp  = (pl.cogs_total||0) + (pl.opex_total||0) + (pl.tax||0);
-      // days: นับจาก daily_inc เหมือนเดิม (เป็นแค่ indicator)
-      const di = allDailyInc.filter(e=>e.date.startsWith(ym));
-      const tx = allTxs.filter(t=>t.date.startsWith(ym));
-      days = [...new Set([...di.map(e=>e.date),...tx.map(t=>t.date)])].length;
-    } else {
-      const txs = allTxs.filter(t=>t.date.startsWith(ym));
-      const di = allDailyInc.filter(e=>e.date.startsWith(ym));
-      inc  = di.reduce((s,e)=>s+e.total,0) + txs.filter(t=>t.type==='income').reduce((s,t)=>s+t.amount,0);
-      exp  = txs.filter(t=>t.type==='expense').reduce((s,t)=>s+t.amount,0);
-      days = [...new Set([...di.map(e=>e.date),...txs.map(t=>t.date)])].length;
-    }
-    return {ym, mo, inc, exp, gp: hasSnap ? (pl.net_profit||0) : inc-exp, days};
+    // ── ใช้ computePLFromData เสมอ (แหล่งเดียวกับหน้า P&L) ให้ตัวเลขตรงกันทุกเดือน ──
+    // รายจ่าย = COGS + OpEx + ภาษี  → รายรับ − รายจ่าย = กำไรสุทธิ (net_profit) พอดี
+    const inc = pl.revenue || 0;
+    const exp = (pl.cogs_total||0) + (pl.opex_total||0) + (pl.tax||0);
+    const gp  = pl.net_profit || 0;
+    const di = allDailyInc.filter(e=>e.date.startsWith(ym));
+    const tx = allTxs.filter(t=>t.date.startsWith(ym));
+    const days = [...new Set([...di.map(e=>e.date),...tx.map(t=>t.date)])].length;
+    return {ym, mo, inc, exp, gp, days};
   });
 
   // Year/Month filter
@@ -7682,8 +7674,8 @@ function renderReports() {
   const hasAnySnap = !!(data[snapKey] && Object.values(data[snapKey]).some(s=>s.revenue>0));
   const repMonthlyTitle = document.getElementById('rep-monthly-title');
   if (repMonthlyTitle) repMonthlyTitle.textContent = `รายรับ vs รายจ่าย รายเดือน ${repYear}`;
-  const profitLabel = hasAnySnap ? 'กำไรสุทธิ (จาก P&L)' : 'กำไรขั้นต้น';
-  const marginLabel = hasAnySnap ? 'Net Margin เฉลี่ย' : 'Gross Margin เฉลี่ย';
+  const profitLabel = 'กำไรสุทธิ (จาก P&L)';
+  const marginLabel = 'Net Margin เฉลี่ย';
 
   let kInc, kExp, kGP, kLabel;
   if (selMoRep > 0) {
@@ -7734,7 +7726,7 @@ function renderReports() {
     type:'line',
     data:{
       labels:MONTHS.slice(1),
-      datasets:[{label:hasAnySnap?'กำไรสุทธิ':'กำไรขั้นต้น',data:mData.map(m=>m.gp),
+      datasets:[{label:'กำไรสุทธิ',data:mData.map(m=>m.gp),
         borderColor:'#0a5e3e',backgroundColor:'rgba(10,94,62,.08)',fill:true,
         tension:.3,pointRadius:4,pointBackgroundColor:'#0a5e3e',
       }]
@@ -7751,8 +7743,8 @@ function renderReports() {
   // Update table headers based on data source
   const thGP = document.getElementById('rep-th-gp');
   const thMg = document.getElementById('rep-th-margin');
-  if (thGP) thGP.textContent = hasAnySnap ? 'กำไรสุทธิ' : 'กำไรขั้นต้น';
-  if (thMg) thMg.textContent = hasAnySnap ? 'Net Margin' : 'Gross Margin';
+  if (thGP) thGP.textContent = 'กำไรสุทธิ';
+  if (thMg) thMg.textContent = 'Net Margin';
 
   // Table
   document.getElementById('rep-table').innerHTML = mData.map(m=>{
