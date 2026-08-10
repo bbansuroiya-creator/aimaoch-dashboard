@@ -2946,6 +2946,9 @@ async function autoBackupToDrive(force) {
 function _checkBackupWarning() {
   const banner = document.getElementById('backup-banner');
   if (!banner) return;
+  // Auto-backup to Google Drive is enabled — banner disabled
+  banner.style.display = 'none';
+  return;
   const last = localStorage.getItem(BACKUP_LS_KEY);
   if (!last) {
     document.getElementById('backup-banner-msg').textContent = 'ยังไม่เคย Backup — กรุณา Backup ข้อมูลเพื่อความปลอดภัย';
