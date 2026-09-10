@@ -2725,6 +2725,11 @@ function _maxDate(o) {
 // po_items is chunked into groups of _PO_CHUNK to handle large datasets
 const _PO_CHUNK = 1000;
 const _PO_MAX_CHUNKS = 30; // supports up to 30,000 PO items
+// txs is chunked (like po_items) to keep the 'main' doc well under Firestore's 1 MiB/doc limit
+const _TX_CHUNK = 1000;
+const _TX_MAX_CHUNKS = 20; // supports up to 20,000 txs
+// large fields moved OUT of 'main' into their own docs so 'main' stays tiny
+const _BIG_KEYS = ['item_master', 'po_discounts', 'shopLogo'];
 
 async function _fsLoad() {
   const fetches = [
@@ -2732,16 +2737,38 @@ async function _fsLoad() {
     _COL.doc('daily_inc').get(),
   ];
   for (let i = 0; i < _PO_MAX_CHUNKS; i++) fetches.push(_COL.doc(`po_items_${i}`).get());
+  const _txStart = fetches.length;
+  for (let i = 0; i < _TX_MAX_CHUNKS; i++) fetches.push(_COL.doc(`txs_${i}`).get());
+  const _bigStart = fetches.length;
+  for (const k of _BIG_KEYS) fetches.push(_COL.doc(`big_${k}`).get());
   const results = await Promise.all(fetches);
   const mainSnap = results[0];
   const incSnap  = results[1];
-  const poSnaps  = results.slice(2);
+  const poSnaps  = results.slice(2, _txStart);
+  const txSnaps  = results.slice(_txStart, _bigStart);
+  const bigSnaps = results.slice(_bigStart);
   const po_items = poSnaps.flatMap(s => s.exists ? (s.data().items || []) : []);
-  return {
-    ...(mainSnap.exists ? mainSnap.data() : {}),
+  const mainData = mainSnap.exists ? mainSnap.data() : {};
+  // txs: prefer chunked docs; fall back to legacy txs still living inside 'main'
+  const _txChunked = txSnaps.some(s => s.exists);
+  const txs = _txChunked
+    ? txSnaps.flatMap(s => s.exists ? (s.data().items || []) : [])
+    : (mainData.txs || []);
+  // strip moved keys out of the legacy main copy so old copies can't shadow the new docs
+  const { txs: _lt, ...restMain } = mainData;
+  const out = {
+    ...restMain,
+    txs,
     po_items,
     daily_inc: incSnap.exists ? (incSnap.data().items || []) : [],
   };
+  _BIG_KEYS.forEach((k, i) => {
+    const snap = bigSnaps[i];
+    if (snap && snap.exists) out[k] = snap.data().v;        // new location wins
+    else if (mainData[k] !== undefined) out[k] = mainData[k]; // legacy fallback
+    delete restMain[k];
+  });
+  return out;
 }
 function _stripUndefined(obj) {
   if (Array.isArray(obj)) return obj.map(_stripUndefined);
@@ -2792,8 +2819,9 @@ async function _fsSave(d, opts = {}) {
   }
 
   // strip control flags ไม่ให้ปนขึ้น cloud
-  const { po_items = [], daily_inc = [], _forceWrite, _resetConfirmed, ...rest } = d;
-  const safeRest = _stripUndefined(rest);
+  const { po_items = [], daily_inc = [], txs = [], item_master, po_discounts, shopLogo, _forceWrite, _resetConfirmed, ...rest } = d;
+  const safeRest = _stripUndefined(rest);   // 'main' no longer carries txs / item_master / po_discounts / shopLogo
+  const _bigVals = { item_master, po_discounts, shopLogo };
 
   // ─────────────────────────────────────────────────────────────
   // เขียนทุก doc เป็น batch เดียว — all-or-nothing (กัน torn write)
@@ -2806,12 +2834,26 @@ async function _fsSave(d, opts = {}) {
     _showSaveError(`รายการ PO (${po_items.length}) เกินความจุระบบ (${_PO_CAP}) — ส่วนที่เกินจะไม่ถูกบันทึก กรุณาแจ้งผู้ดูแลเพื่อขยายความจุ`);
   }
 
+  const _TX_CAP = _TX_CHUNK * _TX_MAX_CHUNKS;
+  if (txs.length > _TX_CAP) {
+    console.error(`txs overflow: ${txs.length} เกินความจุ ${_TX_CAP}`);
+    _showSaveError(`รายการรายรับ-รายจ่าย (${txs.length}) เกินความจุระบบ (${_TX_CAP}) — กรุณาแจ้งผู้ดูแลเพื่อขยายความจุ`);
+  }
+
   const batch = _db.batch();
   batch.set(_COL.doc('main'), safeRest);
   batch.set(_COL.doc('daily_inc'), { items: _stripUndefined(daily_inc) });
   for (let i = 0; i < _PO_MAX_CHUNKS; i++) {
     const chunk = _stripUndefined(po_items.slice(i * _PO_CHUNK, (i + 1) * _PO_CHUNK));
     batch.set(_COL.doc(`po_items_${i}`), { items: chunk });
+  }
+  for (let i = 0; i < _TX_MAX_CHUNKS; i++) {
+    const chunk = _stripUndefined(txs.slice(i * _TX_CHUNK, (i + 1) * _TX_CHUNK));
+    batch.set(_COL.doc(`txs_${i}`), { items: chunk });
+  }
+  for (const k of _BIG_KEYS) {
+    const v = _bigVals[k];
+    batch.set(_COL.doc(`big_${k}`), { v: (v === undefined ? null : _stripUndefined(v)) });
   }
   await batch.commit();
   // เขียน cloud สำเร็จ — เคลียร์ธง "ค้างยังไม่ขึ้น cloud"
@@ -9504,6 +9546,8 @@ function confirmClearAll() {
     _COL.doc('daily_inc').delete(),
   ];
   for (let i = 0; i < _PO_MAX_CHUNKS; i++) delWrites.push(_COL.doc(`po_items_${i}`).delete());
+  for (let i = 0; i < _TX_MAX_CHUNKS; i++) delWrites.push(_COL.doc(`txs_${i}`).delete());
+  for (const k of _BIG_KEYS) delWrites.push(_COL.doc(`big_${k}`).delete());
   Promise.all(delWrites).catch(()=>{});
   toast('🗑️ ล้างข้อมูลทั้งหมดแล้ว — กำลังโหลดใหม่...', '');
   setTimeout(() => location.reload(), 1200);
