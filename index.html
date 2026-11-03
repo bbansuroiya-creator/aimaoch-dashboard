@@ -2731,7 +2731,103 @@ const _TX_MAX_CHUNKS = 20; // supports up to 20,000 txs
 // large fields moved OUT of 'main' into their own docs so 'main' stays tiny
 const _BIG_KEYS = ['item_master', 'po_discounts', 'shopLogo'];
 
-async function _fsLoad() {
+// ── SYNC REVISION ─────────────────────────────────────────────
+// ทุกครั้งที่บันทึก จะประทับ "_rev" เดียวกันลงทุก doc (main, daily_inc, po_items_*, txs_*, big_*)
+//  • main เปลี่ยนทุกครั้ง → onSnapshot ของเครื่องอื่นยิงเสมอ (เดิม: คีย์รายการ/PO แล้ว main ไม่เปลี่ยน → เครื่องอื่นไม่รู้)
+//  • ตอนอ่าน ถ้า _rev ของแต่ละ doc ไม่ตรงกัน = อ่านเจอกลางการเขียน (torn read) → อ่านใหม่
+//  • ใช้ตรวจว่า "มีเครื่องอื่นบันทึกแทรกเข้ามา" ก่อนเราเขียนทับ → รวมข้อมูลแทนการทับ
+const _DEVICE_ID = (() => {
+  try {
+    let id = localStorage.getItem('aimaoch_device_id');
+    if (!id) { id = Math.random().toString(36).slice(2, 10); localStorage.setItem('aimaoch_device_id', id); }
+    return id;
+  } catch { return Math.random().toString(36).slice(2, 10); }
+})();
+function _newRev() { return Date.now().toString(36) + '_' + _DEVICE_ID + '_' + Math.random().toString(36).slice(2, 6); }
+let _baseData = null;   // สำเนาข้อมูล cloud ล่าสุดที่เครื่องนี้ซิงก์ตรงกัน (ใช้เป็นฐานในการรวมข้อมูล 3 ทาง)
+function _clone(o) { try { return JSON.parse(JSON.stringify(o)); } catch { return null; } }
+const _MERGE_ARRAYS = ['txs', 'po_items', 'daily_inc'];
+const _LOCAL_ONLY_KEYS = ['current_user'];   // สถานะเฉพาะเครื่อง ไม่ให้เครื่องอื่นมาเปลี่ยน
+// รวมข้อมูล: base = ฐานร่วม (อาจเป็น null), local = ของเครื่องนี้, cloud = ของล่าสุดบน cloud
+//  - รายการ (txs/po_items/daily_inc) รวมตาม id: ใครแก้จากฐานคนนั้นชนะ, ลบจากฝั่งไหนก็ถือว่าลบ, เพิ่มใหม่ทั้งสองฝั่งเก็บหมด
+//  - ค่าอื่นๆ ทีละ key: ถ้าเครื่องนี้แก้จากฐาน ใช้ของเครื่องนี้ ไม่งั้นใช้ของ cloud
+//  - ไม่มีฐาน (กู้หลังแท็บปิดกลางคัน) → รวมแบบ union โดยของเครื่องนี้ชนะ (ไม่ทำข้อมูลหาย)
+function _mergeData(base, local, cloud) {
+  const J = v => JSON.stringify(v === undefined ? null : v);
+  const out = {};
+  const keys = new Set([...Object.keys(cloud || {}), ...Object.keys(local || {})]);
+  for (const k of keys) {
+    if (k === '_rev' || k.startsWith('_force') || k === '_resetConfirmed') continue;
+    if (_MERGE_ARRAYS.includes(k)) continue;
+    if (!base) { out[k] = (local && k in local) ? local[k] : cloud[k]; continue; }
+    const localChanged = J(local && local[k]) !== J(base[k]);
+    out[k] = localChanged ? (local ? local[k] : undefined) : cloud[k];
+    if (out[k] === undefined) delete out[k];
+  }
+  for (const k of _MERGE_ARRAYS) {
+    const L = (local && local[k]) || [], C = (cloud && cloud[k]) || [], B = (base && base[k]) || [];
+    const noId = it => !it || it.id === undefined || it.id === null || it.id === '';
+    const bMap = new Map(B.filter(x => !noId(x)).map(x => [String(x.id), x]));
+    const lMap = new Map(L.filter(x => !noId(x)).map(x => [String(x.id), x]));
+    const cMap = new Map(C.filter(x => !noId(x)).map(x => [String(x.id), x]));
+    const res = [];
+    const seen = new Set();
+    // เรียงตามลำดับ cloud ก่อน แล้วต่อด้วยรายการใหม่ของเครื่องนี้
+    for (const src of [C, L]) for (const it of src) {
+      if (noId(it)) continue;
+      const id = String(it.id);
+      if (seen.has(id)) continue; seen.add(id);
+      const l = lMap.get(id), c = cMap.get(id), b = bMap.get(id);
+      if (base && b) {
+        if (!l || !c) continue;                          // ถูกลบฝั่งใดฝั่งหนึ่ง
+        res.push(J(l) !== J(b) ? l : c);                 // เครื่องนี้แก้ → ใช้ของเครื่องนี้
+      } else {
+        res.push(l || c);                                // รายการใหม่ (หรือไม่มีฐาน) → เก็บไว้ ของเครื่องนี้ชนะ
+      }
+    }
+    // รายการที่ไม่มี id: ใช้ของฝั่งที่มีการเปลี่ยนแปลง
+    const lNo = L.filter(noId), cNo = C.filter(noId), bNo = B.filter(noId);
+    res.push(...(base && J(lNo) === J(bNo) ? cNo : lNo));
+    out[k] = res;
+  }
+  return out;
+}
+// วาดหน้าที่เปิดอยู่ใหม่ (หลังได้ข้อมูลจากเครื่องอื่น)
+// ไม่วาดใหม่ระหว่างผู้ใช้กำลังกรอกฟอร์ม/เปิด popup อยู่ (กันสิ่งที่พิมพ์ค้างหาย) — รอจนว่างแล้วค่อยวาด
+let _rerenderTimer = null;
+function _userIsEditing() {
+  if (document.querySelector('.modal-overlay.open, #modal-overlay.open, #income-modal-overlay.open, #salary-modal-overlay.open')) return true;
+  const ae = document.activeElement;
+  if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.closest('.page.active, .modal-overlay, [id$="-modal-overlay"]')) return true;
+  return false;
+}
+function _rerenderActivePage() {
+  clearTimeout(_rerenderTimer);
+  if (_userIsEditing()) { _rerenderTimer = setTimeout(_rerenderActivePage, 3000); return; }
+  try {
+    const pid = document.querySelector('.page.active')?.id?.replace('page-', '');
+    if (pid === 'overview' || !pid) renderOverview();
+    else if (pid === 'transactions') renderTxTable();
+    else if (pid === 'purchasing') renderPO();
+    else if (pid === 'inventory') renderInventory();
+    else if (pid === 'reports') {
+      if (_repTab === 'purchase') renderRepPO();
+      else if (_repTab === 'price') renderPriceItemList();
+      else renderReports();
+    }
+    else if (pid === 'salary') renderSalary();
+    else if (pid === 'pl') renderPL();
+    else if (pid === 'item-master') renderItemMaster();
+    else if (pid === 'categories') renderCategoriesPage();
+    else if (pid === 'suppliers') renderSuppliersPage();
+    else if (pid === 'tx-cats') renderTxCatsPage();
+    else if (pid === 'backup') renderBackupInfo();
+    else if (pid === 'general-settings') renderDeliveryRateList();
+    else if (pid === 'users') renderUsersPage();
+  } catch (e) { console.warn('rerender error', e); }
+}
+
+async function _fsLoadOnce() {
   const fetches = [
     _COL.doc('main').get(),
     _COL.doc('daily_inc').get(),
@@ -2768,6 +2864,24 @@ async function _fsLoad() {
     else if (mainData[k] !== undefined) out[k] = mainData[k]; // legacy fallback
     delete restMain[k];
   });
+  if (Array.isArray(out.item_master)) out.item_master.forEach(im => { if (im && typeof im === 'object') delete im._all_prices; });
+  // ตรวจความสอดคล้อง: ทุก doc ที่มีอยู่ต้องมี _rev เท่ากับ main (เขียนพร้อมกันใน batch เดียว)
+  const mainRev = mainData._rev;
+  if (mainRev) {
+    const others = [incSnap, ...poSnaps, ...txSnaps, ...bigSnaps].filter(s => s && s.exists);
+    if (others.some(s => (s.data() || {})._rev !== mainRev)) out._torn = true;
+  }
+  return out;
+}
+// อ่านข้อมูลทั้งหมด — ถ้าเจอ torn read (อ่านระหว่างเครื่องอื่นกำลังเขียน) จะอ่านใหม่สูงสุด 4 ครั้ง
+async function _fsLoad() {
+  let out;
+  for (let i = 0; i < 4; i++) {
+    out = await _fsLoadOnce();
+    if (!out._torn) return out;
+    await new Promise(r => setTimeout(r, 500 + i * 500));
+  }
+  console.warn('_fsLoad: ข้อมูลยังไม่สอดคล้องหลังอ่านซ้ำ (torn read)');
   return out;
 }
 function _stripUndefined(obj) {
@@ -2782,10 +2896,13 @@ function _stripUndefined(obj) {
   return obj;
 }
 async function _fsSave(d, opts = {}) {
+  const _origD = d;
   const { force = false } = opts;   // force = ข้าม guard (ใช้ตอน restore/purge ที่ตั้งใจ)
   // Mark saving — ป้องกัน onSnapshot ที่ยิงจาก write ของเราเองมา overwrite _dbCache
   _isSaving = true;
   clearTimeout(_isSavingTimer);
+  let _dirtyStamp = null;
+  try { _dirtyStamp = localStorage.getItem(SK + '_dirty'); } catch {}
 
   // (rules เป็นแบบเปิด ไม่ต้องพิสูจน์ auth — iOS จึงเขียนได้เสมอ)
 
@@ -2794,9 +2911,19 @@ async function _fsSave(d, opts = {}) {
   // อ่านจำนวนรายการปัจจุบันใน cloud ก่อน ถ้าข้อมูลใหม่หด >50% ให้หยุด
   // (ยกเว้นสั่ง force เช่น restore / purge ที่ผู้ใช้ตั้งใจลบเอง)
   // ─────────────────────────────────────────────────────────────
+  let _merged = false;
   if (!force) {
     try {
       const cloud = await _fsLoad();
+      // ── มีเครื่องอื่นบันทึกแทรกเข้ามาหลังจากที่เครื่องนี้โหลดข้อมูล → รวมข้อมูล แทนการเขียนทับ ──
+      if (!cloud._torn && cloud._rev && cloud._rev !== d._rev) {
+        const keepLocal = {};
+        for (const k of _LOCAL_ONLY_KEYS) if (k in d) keepLocal[k] = d[k];
+        const ctl = {}; for (const k of ['_forceWrite', '_resetConfirmed']) if (k in d) ctl[k] = d[k];
+        d = { ..._mergeData(_baseData, d, cloud), ...keepLocal, ...ctl };
+        _merged = true;
+        console.info('_fsSave: รวมข้อมูลกับการแก้ไขจากเครื่องอื่นแล้ว', cloud._rev, '→ ใหม่');
+      }
       const _n = a => Array.isArray(a) ? a.length : 0;
       const checks = [
         ['รายรับ-รายจ่าย', _n(d.txs),       _n(cloud.txs)],
@@ -2819,9 +2946,15 @@ async function _fsSave(d, opts = {}) {
   }
 
   // strip control flags ไม่ให้ปนขึ้น cloud
-  const { po_items = [], daily_inc = [], txs = [], item_master, po_discounts, shopLogo, _forceWrite, _resetConfirmed, ...rest } = d;
-  const safeRest = _stripUndefined(rest);   // 'main' no longer carries txs / item_master / po_discounts / shopLogo
-  const _bigVals = { item_master, po_discounts, shopLogo };
+  const { po_items = [], daily_inc = [], txs = [], item_master, po_discounts, shopLogo, _forceWrite, _resetConfirmed, _torn, ...rest } = d;
+  const _rev = _newRev();
+  const safeRest = _stripUndefined({ ...rest, _rev });   // 'main' no longer carries txs / item_master / po_discounts / shopLogo
+  // ล้าง _all_prices (ฟิลด์ที่ไม่ได้ใช้และบวมซ้ำจนเกิน 1 MB) ออกจาก item_master ก่อนขึ้น cloud
+  const _imClean = Array.isArray(item_master)
+    ? item_master.map(im => { if (im && typeof im === 'object' && '_all_prices' in im) { const { _all_prices, ...r } = im; return r; } return im; })
+    : item_master;
+  if (Array.isArray(d.item_master)) d.item_master = _imClean;
+  const _bigVals = { item_master: _imClean, po_discounts, shopLogo };
 
   // ─────────────────────────────────────────────────────────────
   // เขียนทุก doc เป็น batch เดียว — all-or-nothing (กัน torn write)
@@ -2842,25 +2975,58 @@ async function _fsSave(d, opts = {}) {
 
   const batch = _db.batch();
   batch.set(_COL.doc('main'), safeRest);
-  batch.set(_COL.doc('daily_inc'), { items: _stripUndefined(daily_inc) });
+  const _docs = [['daily_inc', { items: _stripUndefined(daily_inc), _rev }]];
   for (let i = 0; i < _PO_MAX_CHUNKS; i++) {
     const chunk = _stripUndefined(po_items.slice(i * _PO_CHUNK, (i + 1) * _PO_CHUNK));
-    batch.set(_COL.doc(`po_items_${i}`), { items: chunk });
+    _docs.push([`po_items_${i}`, { items: chunk, _rev }]);
   }
   for (let i = 0; i < _TX_MAX_CHUNKS; i++) {
     const chunk = _stripUndefined(txs.slice(i * _TX_CHUNK, (i + 1) * _TX_CHUNK));
-    batch.set(_COL.doc(`txs_${i}`), { items: chunk });
+    _docs.push([`txs_${i}`, { items: chunk, _rev }]);
   }
   for (const k of _BIG_KEYS) {
     const v = _bigVals[k];
-    batch.set(_COL.doc(`big_${k}`), { v: (v === undefined ? null : _stripUndefined(v)) });
+    _docs.push([`big_${k}`, { v: (v === undefined ? null : _stripUndefined(v)), _rev }]);
   }
-  await batch.commit();
-  // เขียน cloud สำเร็จ — เคลียร์ธง "ค้างยังไม่ขึ้น cloud"
-  try { localStorage.removeItem(SK + '_dirty'); } catch {}
+  // ตรวจขนาด doc ก่อนเขียน — Firestore จำกัด 1 MiB/doc ถ้าเกิน ทั้ง batch จะถูกปฏิเสธ (เคยเกิดแล้ว 09-2026)
+  {
+    const _sz = o => { try { return new Blob([JSON.stringify(o)]).size; } catch { return 0; } };
+    const big = [['main', safeRest], ..._docs].map(([n, o]) => [n, _sz(o)]).filter(([, b]) => b > 900000);
+    if (big.length) {
+      console.error('Firestore doc ใกล้/เกิน 1 MiB:', big);
+      const over = big.filter(([, b]) => b > 1040000);
+      if (over.length) {
+        _isSaving = false;
+        throw new Error(`ข้อมูลส่วน "${over.map(x => x[0]).join(', ')}" ใหญ่เกินขีดจำกัด Cloud (1 MB/ชุด) — กรุณาแจ้งผู้ดูแลระบบ`);
+      }
+    }
+  }
+  for (const [name, obj] of _docs) batch.set(_COL.doc(name), obj);
+  try {
+    await batch.commit();
+  } catch (e) {
+    _isSaving = false;
+    throw e;
+  }
+  // เขียน cloud สำเร็จ — อัปเดต rev + ฐานข้อมูลร่วม
+  d._rev = _rev;
+  delete d._torn;
+  _baseData = _clone(d);
+  if (_merged && _dbCache === _origD) {
+    // ได้ข้อมูลที่รวมกับของเครื่องอื่น → ใช้เป็นข้อมูลปัจจุบัน + วาดหน้าใหม่
+    _dbCache = d; _plCache = {};
+    try { localStorage.setItem(SK, JSON.stringify(d)); } catch {}
+    _rerenderActivePage();
+    toast('🔄 รวมข้อมูลที่เครื่องอื่นเพิ่งบันทึกเข้ามาแล้ว', 'success');
+  } else if (_dbCache === d) {
+    try { localStorage.setItem(SK, JSON.stringify(d)); } catch {}
+  }
+  // ถ้า _dbCache เป็นคนละชุดกับที่เพิ่งเขียน (เช่น restore) ไม่ประทับ rev ให้ → listener จะดึงชุดที่เขียนจริงมาเอง
+  // เคลียร์ธง "ค้างยังไม่ขึ้น cloud" — เฉพาะถ้าไม่มีการบันทึกใหม่เข้ามาระหว่างนี้
+  try { if (localStorage.getItem(SK + '_dirty') === _dirtyStamp) localStorage.removeItem(SK + '_dirty'); } catch {}
 
-  // หน่วง 4 วินาทีก่อน allow onSnapshot — เผื่อ Firestore propagate ไม่ทัน
-  _isSavingTimer = setTimeout(() => { _isSaving = false; }, 4000);
+  // หน่วง 4 วินาทีก่อน allow onSnapshot — แล้วเช็คว่ามีเครื่องอื่นบันทึกเข้ามาระหว่างนั้นไหม (กันพลาดอัปเดต)
+  _isSavingTimer = setTimeout(() => { _isSaving = false; _checkRemote(); }, 4000);
 }
 
 function loadData() { return _dbCache; }
@@ -2900,7 +3066,7 @@ function saveData(d) {
   } else {
     // ── safety net: เก็บสำเนาลงเครื่อง + ตั้งธง "ยังไม่ยืนยันว่าขึ้น cloud" ก่อนเขียน ──
     // ถ้า cloud เขียนไม่สำเร็จ (หรือแท็บปิดกลางคัน) ธงนี้จะค้าง → เปิดมาครั้งหน้าจะกู้ข้อมูลให้อัตโนมัติ
-    try { localStorage.setItem(SK, JSON.stringify(d)); localStorage.setItem(SK + '_dirty', '1'); } catch {}
+    try { localStorage.setItem(SK, JSON.stringify(d)); localStorage.setItem(SK + '_dirty', String(Date.now()) + Math.random().toString(36).slice(2, 6)); } catch {}
     const _force = !!(d._resetConfirmed || d._forceWrite);   // ลบ/รีเซ็ต/purge ที่ตั้งใจ = ข้าม guard
     _fsSave(d, { force: _force }).then(() => {
       _hideSaveError();   // เขียนสำเร็จ — ซ่อนแถบเตือน (ถ้าเคยขึ้น)
@@ -2940,6 +3106,52 @@ function _retrySave() {
     if (e.code === 'GUARD_BLOCK') { toast('⛔ ' + e.message, 'error'); return; }
     _showSaveError(e.message || 'ยังบันทึกไม่สำเร็จ');
   });
+}
+
+// ── ดึงข้อมูลที่เครื่องอื่นบันทึก ─────────────────────────────
+let _pulling = false;
+async function _pullRemote(reason) {
+  if (!_dbReady || _isSaving || _pulling || window.location.protocol === 'file:') return;
+  _pulling = true;
+  try {
+    const fresh = await _fsLoad();
+    if (_isSaving) return;
+    if (fresh._torn) { setTimeout(() => _pullRemote('retry-torn'), 3000); return; }
+    if (fresh._rev && fresh._rev === _dbCache._rev) return;   // มีข้อมูลชุดนี้อยู่แล้ว
+    let dirty = null; try { dirty = localStorage.getItem(SK + '_dirty'); } catch {}
+    if (!fresh._rev) {
+      // ข้อมูลรูปแบบเก่า (ยังไม่มี _rev) — คงกันข้อมูลหดแบบเดิมไว้
+      const _n = a => Array.isArray(a) ? a.length : 0;
+      if (_n(fresh.po_items) < _n(_dbCache.po_items) || _n(fresh.txs) < _n(_dbCache.txs) || _n(fresh.daily_inc) < _n(_dbCache.daily_inc)) return;
+    }
+    if (dirty) {
+      // เครื่องนี้มีข้อมูลที่ยังไม่ขึ้น cloud → ให้ _fsSave รวมข้อมูลแล้วเขียนขึ้นไป (ไม่ทับของใคร)
+      _fsSave(_dbCache).then(_hideSaveError).catch(e => { if (e.code !== 'GUARD_BLOCK') _showSaveError(e.message || 'ซิงก์ไม่สำเร็จ'); });
+      return;
+    }
+    const keep = {};
+    for (const k of _LOCAL_ONLY_KEYS) if (k in _dbCache) keep[k] = _dbCache[k];
+    for (const k of _LOCAL_ONLY_KEYS) delete fresh[k];
+    _dbCache = { ...fresh, ...keep };
+    _baseData = _clone(_dbCache);
+    _plCache = {};
+    try { localStorage.setItem(SK, JSON.stringify(_dbCache)); } catch {}
+    _rerenderActivePage();
+    console.info('ซิงก์ข้อมูลจากเครื่องอื่นแล้ว', reason || '', fresh._rev);
+  } catch (e) {
+    console.warn('_pullRemote error', e);
+  } finally {
+    _pulling = false;
+  }
+}
+// เช็คแบบเบา: อ่านแค่ doc main ดู _rev ถ้าไม่ตรงค่อยดึงทั้งหมด
+async function _checkRemote() {
+  if (!_dbReady || _isSaving || window.location.protocol === 'file:') return;
+  try {
+    const snap = await _COL.doc('main').get();
+    const rev = snap.exists ? (snap.data() || {})._rev : null;
+    if (rev && rev !== _dbCache._rev) _pullRemote('check');
+  } catch (e) { /* offline — ไว้รอบหน้า */ }
 }
 
 // localStorage fallback key (kept for migration only)
@@ -9995,10 +10207,11 @@ function buildItemMasterFromPO() {
         exists.last_price_date = info.lastDate;
       }
       if (info.prices.length > 0) {
-        const allPrices = [...(exists._all_prices || []), ...info.prices];
-        exists._all_prices = allPrices;
-        exists.avg_price = allPrices.reduce((s, p) => s + p, 0) / allPrices.length;
+        // เดิม: ต่อท้าย _all_prices ด้วยราคาจาก PO ทั้งหมดทุกครั้งที่กดปุ่ม → ซ้ำสะสมจนเกิน 1 MB (11-2026)
+        // ใหม่: คำนวณค่าเฉลี่ยจาก PO ปัจจุบันตรงๆ ไม่เก็บรายการราคา
+        exists.avg_price = info.prices.reduce((s, p) => s + p, 0) / info.prices.length;
       }
+      delete exists._all_prices;
       skipped++;
     } else {
       const avgP = info.prices.length ? info.prices.reduce((s, p) => s + p, 0) / info.prices.length : 0;
@@ -10011,7 +10224,6 @@ function buildItemMasterFromPO() {
         last_price: info.lastPrice,
         last_price_date: info.lastDate,
         avg_price: avgP,
-        _all_prices: info.prices,
         min_qty: 0,
         note: '',
         active: true,
@@ -10224,7 +10436,6 @@ function saveItemMaster() {
       name, code: codeToUse, cat,
       unit: document.getElementById('im-modal-unit').value.trim(),
       suppliers, last_price: lastPrice, avg_price: lastPrice,
-      _all_prices: lastPrice > 0 ? [lastPrice] : [],
       min_qty: parseFloat(document.getElementById('im-modal-min-qty').value) || 0,
       note: document.getElementById('im-modal-note').value.trim(),
       active: document.getElementById('im-modal-active').checked,
@@ -10472,6 +10683,8 @@ document.addEventListener('visibilitychange', () => {
           _fsSave(_dbCache)
             .then(() => toast('✅ ซิงค์ข้อมูลที่ค้างขึ้น Cloud แล้ว', 'success'))
             .catch(() => _showSaveError('ยังซิงค์ข้อมูลที่ค้างไม่สำเร็จ — กด "ลองบันทึกใหม่"'));
+        } else {
+          _checkRemote();   // กลับมาที่แอป → ดึงข้อมูลที่เครื่องอื่นบันทึกระหว่างที่ไม่ได้เปิด
         }
       }
     }
@@ -10642,16 +10855,34 @@ document.addEventListener('DOMContentLoaded', async () => {
       // (3) ข้อมูล "ย้อนไปวันเก่ากว่า" (เช่น คีย์ถึงวันที่ 26 แต่เปิดมาเห็นแค่ 23) — เกิดจาก cloud อ่านมาไม่ครบ/torn read
       //     ที่จำนวนรายการใกล้เคียงแต่วันล่าสุดเก่ากว่า → เช็คด้วย "วันล่าสุด" เพิ่มจากการนับจำนวน
       // เงื่อนไขใช้ในเครื่อง: มีรายการมากกว่า  หรือ  วันล่าสุดใหม่กว่าโดยจำนวนไม่ได้น้อยลง
-      if (_local && (_localN > _cloudN || (_localMax > _cloudMax && _localN >= _cloudN))) {
+      // เดิม: ถ้าในเครื่องมีรายการ "มากกว่า" จะใช้ของในเครื่องแล้วเขียนทับ cloud — ทำให้เครื่องที่ข้อมูลเก่า
+      // (เช่น มีรายการที่เครื่องอื่นลบไปแล้ว) เขียนทับข้อมูลใหม่ของเครื่องอื่น → อาการ "เครื่องอื่นไม่เห็นข้อมูลที่อัปเดต"
+      // ใหม่: ใช้ของในเครื่องก็ต่อเมื่อเครื่องนี้มีข้อมูลค้างที่ยังไม่ขึ้น cloud จริง (_dirty) และรวมกับ cloud แทนการทับ
+      if (_local && _dirty && (!fsData._rev || _local._rev !== fsData._rev) && fsData._rev && !fsData._torn) {
+        // มีของค้าง + cloud ถูกเครื่องอื่นอัปเดตไปแล้ว → รวมทั้งสองฝั่ง (ไม่มีฐาน → union, ของเครื่องนี้ชนะ)
+        const _m = _mergeData(null, _local, fsData);
+        _m._rev = fsData._rev;
+        _dbCache = _m;
+        _baseData = _clone(fsData);
+        toast('♻️ พบข้อมูลที่ยังไม่ได้ขึ้น Cloud ในเครื่องนี้ — รวมกับข้อมูลล่าสุดแล้วกำลังซิงก์...', 'warning');
+        _fsSave(_dbCache)
+          .then(() => toast('✅ ซิงก์ข้อมูลขึ้น Cloud สำเร็จแล้ว', 'success'))
+          .catch(() => _showSaveError('ยังซิงก์ข้อมูลขึ้น Cloud ไม่สำเร็จ — อย่าปิดหน้านี้'));
+      } else if (_local && (_dirty || _cloudN === 0 || fsData._torn) && (_localN > _cloudN || (_localMax > _cloudMax && _localN >= _cloudN) || (_dirty && _local._rev === fsData._rev))) {
         _dbCache = _local;
+        _baseData = _clone(fsData);
         toast(`♻️ ข้อมูลใน Cloud (${_cloudN} รายการ ล่าสุด ${_cloudMax||'-'}) เก่ากว่าสำเนาในเครื่อง (${_localN} รายการ ล่าสุด ${_localMax||'-'}) — กู้จากในเครื่องแล้วซิงก์กลับขึ้น Cloud...`, 'warning');
         _fsSave(_dbCache)
           .then(() => { try { localStorage.removeItem(SK + '_dirty'); } catch {} toast('✅ ซิงก์ข้อมูลขึ้น Cloud สำเร็จแล้ว', 'success'); })
           .catch(() => _showSaveError('ยังซิงก์ข้อมูลขึ้น Cloud ไม่สำเร็จ — อย่าปิดหน้านี้'));
       } else {
-        // Cloud ครบกว่าหรือเท่ากับในเครื่อง → ใช้ Cloud เป็นหลัก + อัปเดตสำเนาในเครื่องให้ตรงกัน (เป็น backup)
+        // ใช้ Cloud เป็นหลัก + อัปเดตสำเนาในเครื่องให้ตรงกัน (เป็น backup)
+        // ถ้าในเครื่องมีรายการมากกว่า cloud เก็บสำเนาเดิมไว้อีกชุดกันพลาด (กู้ได้จาก localStorage 'aimaoch_v2_prev')
+        if (_local && _localN > _cloudN) { try { localStorage.setItem(SK + '_prev', _lsRaw); } catch { try { localStorage.removeItem(SK + '_prev'); } catch {} } }
         try { localStorage.removeItem(SK + '_dirty'); } catch {}
+        delete fsData._torn;
         _dbCache = fsData;
+        _baseData = _clone(fsData);
         try { localStorage.setItem(SK, JSON.stringify(fsData)); } catch {}
       }
     } catch (e) {
@@ -10662,29 +10893,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Real-time listener — ใช้สำหรับ sync จาก device อื่น
     // ข้าม snapshot ที่เกิดจาก write ของเราเอง (_isSaving = true)
-    _COL.doc('main').onSnapshot(async snap => {
-      if (!_dbReady || !snap.exists || _isSaving) return;
-      const fresh = await _fsLoad();
-      if (_isSaving) return; // ตรวจอีกครั้งหลัง async load — เผื่อ save เข้ามาระหว่าง load
-      // Anti-shrink: กัน torn/stale read จาก _fsLoad (อ่าน 12 doc ไม่ atomic)
-      // มาทับข้อมูลในเครื่องด้วยชุดที่รายการน้อยกว่า → ต้นเหตุ "คีย์แล้วหายบางที ต้องคีย์ซ้ำ"
-      const _n = a => Array.isArray(a) ? a.length : 0;
-      const _freshMax = _maxDate(fresh), _curMax = _maxDate(_dbCache);
-      if (_n(fresh.po_items)  < _n(_dbCache.po_items)
-       || _n(fresh.txs)       < _n(_dbCache.txs)
-       || _n(fresh.daily_inc) < _n(_dbCache.daily_inc)
-       || (_freshMax && _curMax && _freshMax < _curMax)) {   // กัน "ย้อนวันเก่า": อัปเดตที่วันล่าสุดเก่ากว่าของเดิม
-        console.warn('onSnapshot: เมินอัปเดตที่ทำให้ข้อมูลหด/ย้อนวันเก่า (กันข้อมูลหาย)', {
-          po:   [_n(fresh.po_items),  _n(_dbCache.po_items)],
-          txs:  [_n(fresh.txs),       _n(_dbCache.txs)],
-          inc:  [_n(fresh.daily_inc), _n(_dbCache.daily_inc)],
-          date: [_freshMax, _curMax],
-        });
-        return;
-      }
-      _dbCache = fresh;
-      renderOverview();
-    }, () => {});
+    _COL.doc('main').onSnapshot(snap => {
+      if (!_dbReady || !snap.exists || snap.metadata.hasPendingWrites) return;
+      const rev = (snap.data() || {})._rev;
+      if (rev && rev === _dbCache._rev) return;      // เป็นข้อมูลที่เรามีอยู่แล้ว (รวมถึง write ของเราเอง)
+      if (_isSaving) return;                          // กำลังบันทึก — หลังบันทึกเสร็จ _checkRemote() จะเช็คให้อีกรอบ
+      _pullRemote('snapshot');
+    }, err => { console.warn('onSnapshot error', err); });
+    // สำรอง: เช็คทุก 60 วิ (กรณี listener หลุดเงียบ เช่น iPad พักเครื่อง/เน็ตสลับ)
+    setInterval(() => { if (document.visibilityState === 'visible') _checkRemote(); }, 60000);
+    window.addEventListener('online', () => _checkRemote());
   }
 
   document.body.style.opacity = '';
